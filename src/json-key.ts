@@ -41,6 +41,8 @@ function parseIfJson(rawValue: unknown): unknown {
   }
 }
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function getPath(
   obj: Record<string, unknown>,
   path: string,
@@ -48,7 +50,13 @@ function getPath(
   const parts = path.split(".");
   let current: unknown = obj;
   for (const part of parts) {
-    if (current === null || typeof current !== "object" || Array.isArray(current)) {
+    if (
+      FORBIDDEN_KEYS.has(part) ||
+      current === null ||
+      typeof current !== "object" ||
+      Array.isArray(current) ||
+      !Object.hasOwn(current, part)
+    ) {
       return undefined;
     }
     current = (current as Record<string, unknown>)[part];

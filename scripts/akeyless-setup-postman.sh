@@ -14,7 +14,7 @@ ROLE_NAME="${ROLE_NAME:-/postman-integration-role}"
 REDIRECT_URIS="${REDIRECT_URIS:-http://127.0.0.1:10545/,http://127.0.0.1:10534/}"
 OIDC_SCOPES="${OIDC_SCOPES:-openid,email}"
 UNIQUE_IDENTIFIER="${UNIQUE_IDENTIFIER:-email}"
-ROLE_ITEM_PATH="${ROLE_ITEM_PATH:-/*}"
+ROLE_ITEM_PATH="${ROLE_ITEM_PATH:-/postman/*}"
 API_URL="${AKEYLESS_API_URL:-https://api.akeyless.io}"
 AUTH_HOST="${AKEYLESS_AUTH_HOST:-https://auth.akeyless.io}"
 PROFILE_ARGS=()
@@ -34,7 +34,7 @@ Options:
   --oidc-app-name      OIDC App path (default: /postman-integration)
   --jwt-auth-name      OAuth2/JWT auth method path (default: /postman-jwt)
   --role-name          Access Role path (default: /postman-integration-role)
-  --item-path          Item path the role can read (default: /*)
+  --item-path          Item path the role can read (default: /postman/*)
   --unique-identifier  JWT unique identifier claim (default: email)
   --profile            Akeyless CLI profile name
   --api-url            Akeyless API URL (default: https://api.akeyless.io)
@@ -103,8 +103,30 @@ if [[ -n "${ACCESS_ID}" && -n "${GROUP_ID}" ]]; then
   exit 1
 fi
 
-if ! [[ "${REDIRECT_URIS}" == *"http://127.0.0.1:10545/"* && "${REDIRECT_URIS}" == *"http://127.0.0.1:10534/"* ]]; then
-  echo "Redirect URIs must include http://127.0.0.1:10545/ and http://127.0.0.1:10534/" >&2
+if [[ "${API_URL}" != https://* ]]; then
+  echo "API URL must use the https:// scheme." >&2
+  exit 1
+fi
+if [[ "${AUTH_HOST}" != https://* ]]; then
+  echo "Auth host must use the https:// scheme." >&2
+  exit 1
+fi
+
+HAS_10545=0
+HAS_10534=0
+IFS=',' read -r -a REDIRECT_LIST <<<"${REDIRECT_URIS}"
+for uri in "${REDIRECT_LIST[@]}"; do
+  case "${uri}" in
+    "http://127.0.0.1:10545/") HAS_10545=1 ;;
+    "http://127.0.0.1:10534/") HAS_10534=1 ;;
+    *)
+      echo "Unsupported redirect URI: ${uri}. Only http://127.0.0.1:10545/ and http://127.0.0.1:10534/ are allowed." >&2
+      exit 1
+      ;;
+  esac
+done
+if [[ "${HAS_10545}" -ne 1 || "${HAS_10534}" -ne 1 ]]; then
+  echo "Redirect URIs must include both http://127.0.0.1:10545/ and http://127.0.0.1:10534/" >&2
   exit 1
 fi
 
@@ -117,15 +139,10 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ "${ACCESS_ID}" == *'"'* || "${GROUP_ID}" == *'"'* ]]; then
-  echo "access-id and group-id must not contain double quotes." >&2
-  exit 1
-fi
-
 if [[ -n "${ACCESS_ID}" ]]; then
-  PERMISSION_ASSIGNMENT="[{\"assignment_type\":\"AUTH_METHOD\",\"access_id\":\"${ACCESS_ID}\"}]"
+  PERMISSION_ASSIGNMENT="$(python3 -c 'import json,sys; print(json.dumps([{"assignment_type":"AUTH_METHOD","access_id":sys.argv[1]}]))' "${ACCESS_ID}")"
 else
-  PERMISSION_ASSIGNMENT="[{\"assignment_type\":\"GROUP\",\"group_id\":\"${GROUP_ID}\"}]"
+  PERMISSION_ASSIGNMENT="$(python3 -c 'import json,sys; print(json.dumps([{"assignment_type":"GROUP","group_id":sys.argv[1]}]))' "${GROUP_ID}")"
 fi
 
 echo "This will create:"

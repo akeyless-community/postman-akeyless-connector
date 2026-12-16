@@ -4,7 +4,10 @@
  * loopback ports the Postman desktop app uses. Never prints secret values.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { exec } from "node:child_process";
+import { execFile } from "node:child_process";
+import { timingSafeEqual } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
   authenticateWithJwt,
@@ -20,7 +23,9 @@ import {
   POSTMAN_REDIRECT_URIS,
   type ConnectorConfig,
 } from "./types.js";
-import { normalizeApiUrl } from "./urls.js";
+import { assertHttpsUrl, normalizeApiUrl } from "./urls.js";
+
+const CALLBACK_TIMEOUT_MS = 5 * 60 * 1000;
 
 async function main(): Promise<void> {
   const { values } = parseArgs({
@@ -148,7 +153,19 @@ function waitForAuthorizationCode(
   const pathname = redirect.pathname || "/";
 
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      server.close();
+      fn();
+    };
+
     const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      res.setHeader("Cache-Control", "no-store");
       try {
         const requestUrl = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
         if (requestUrl.pathname !== pathname && requestUrl.pathname !== pathname.replace(/\/$/, "")) {
@@ -158,17 +175,18 @@ function waitForAuthorizationCode(
         }
         const error = requestUrl.searchParams.get("error");
         if (error) {
-          failPage(res, error);
-          server.close();
-          reject(new Error(`OIDC error: ${error}`));
+          const safeError = sanitizeErrorLabel(error);
+          failPage(res, safeError);
+          finish(() => reject(new Error(`OIDC error: ${safeError}`)));
           return;
         }
         const state = requestUrl.searchParams.get("state");
         const code = requestUrl.searchParams.get("code");
-        if (!code || state !== expectedState) {
+        if (!code || !stateMatches(state, expectedState)) {
           failPage(res, "invalid_state");
-          server.close();
-          reject(new Error("OIDC callback missing code or state did not match"));
+          finish(() =>
+            reject(new Error("OIDC callback missing code or state did not match")),
+          );
           return;
         }
         res.statusCode = 200;
@@ -176,19 +194,42 @@ function waitForAuthorizationCode(
         res.end(
           "<html><body><p>Akeyless authentication complete. You can close this tab and return to the terminal.</p></body></html>",
         );
-        server.close();
-        resolve(code);
+        finish(() => resolve(code));
       } catch (err) {
-        server.close();
-        reject(err);
+        finish(() => reject(err));
       }
     });
 
-    server.on("error", reject);
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error("OIDC callback timed out")));
+    }, CALLBACK_TIMEOUT_MS);
+    timer.unref();
+
+    server.on("error", (err) => finish(() => reject(err)));
     server.listen(port, "127.0.0.1", () => {
-      openBrowser(authorizeUrl);
+      try {
+        openBrowser(authorizeUrl);
+      } catch (err) {
+        finish(() => reject(err));
+      }
     });
   });
+}
+
+function stateMatches(actual: string | null, expected: string): boolean {
+  if (!actual) {
+    return false;
+  }
+  const actualBuf = Buffer.from(actual, "utf8");
+  const expectedBuf = Buffer.from(expected, "utf8");
+  if (actualBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(actualBuf, expectedBuf);
+}
+
+function sanitizeErrorLabel(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64) || "unknown_error";
 }
 
 function failPage(res: ServerResponse, message: string): void {
@@ -197,21 +238,58 @@ function failPage(res: ServerResponse, message: string): void {
   res.end(`Authentication failed: ${message}`);
 }
 
+export interface BrowserLaunchCommand {
+  command: string;
+  args: string[];
+  url: string;
+}
+
+export function buildBrowserLaunchCommand(
+  url: string,
+  platform: NodeJS.Platform = process.platform,
+): BrowserLaunchCommand {
+  const safeUrl = assertHttpsUrl(url, "authorization URL", {
+    allowQuery: true,
+  }).toString();
+
+  if (platform === "darwin") {
+    return { command: "open", args: [safeUrl], url: safeUrl };
+  }
+  if (platform === "win32") {
+    return {
+      command: "rundll32.exe",
+      args: ["url.dll,FileProtocolHandler", safeUrl],
+      url: safeUrl,
+    };
+  }
+  return { command: "xdg-open", args: [safeUrl], url: safeUrl };
+}
+
 function openBrowser(url: string): void {
-  const platform = process.platform;
-  const cmd =
-    platform === "darwin"
-      ? `open ${JSON.stringify(url)}`
-      : platform === "win32"
-        ? `start "" ${JSON.stringify(url)}`
-        : `xdg-open ${JSON.stringify(url)}`;
-  exec(cmd, () => {
-    process.stderr.write(`If the browser did not open, visit:\n${url}\n`);
+  const launch = buildBrowserLaunchCommand(url);
+  execFile(launch.command, launch.args, (err) => {
+    if (err) {
+      process.stderr.write(`If the browser did not open, visit:\n${launch.url}\n`);
+    }
   });
 }
 
-main().catch((err) => {
-  const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`${message}\n`);
-  process.exit(1);
-});
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) {
+    return false;
+  }
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(entry);
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectExecution()) {
+  main().catch((err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`${message}\n`);
+    process.exit(1);
+  });
+}

@@ -32,6 +32,7 @@ export type {
   TokenResponse,
 } from "./types.js";
 export {
+  assertHttpsUrl,
   issuerUrlForAccount,
   jwksUrl,
   normalizeApiUrl,

@@ -123,4 +123,86 @@ describe("auth", () => {
     );
     assert.equal(token, "t-session");
   });
+
+  it("rejects mismatched issuer in OIDC discovery", async () => {
+    const fetcher: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({ ...discovery, issuer: "https://evil.example/oidc" }),
+        { status: 200 },
+      );
+    await assert.rejects(
+      () => discoverOpenId(discovery.issuer, fetcher),
+      /issuer does not match/,
+    );
+  });
+
+  it("rejects non-HTTPS authorization_endpoint or token_endpoint in OIDC discovery", async () => {
+    const badAuthFetcher: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ...discovery,
+          authorization_endpoint: "http://auth.akeyless.io/oauth2/auth",
+        }),
+        { status: 200 },
+      );
+    await assert.rejects(
+      () => discoverOpenId(discovery.issuer, badAuthFetcher),
+      /https:\/\//,
+    );
+
+    const badTokenFetcher: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ...discovery,
+          token_endpoint: "file:///etc/passwd",
+        }),
+        { status: 200 },
+      );
+    await assert.rejects(
+      () => discoverOpenId(discovery.issuer, badTokenFetcher),
+      /https:\/\//,
+    );
+  });
+
+  it("rejects OIDC discovery without PKCE S256 support", async () => {
+    const fetcher: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ...discovery,
+          code_challenge_methods_supported: ["plain"],
+        }),
+        { status: 200 },
+      );
+    await assert.rejects(
+      () => discoverOpenId(discovery.issuer, fetcher),
+      /PKCE S256/,
+    );
+  });
+
+  it("rejects non-HTTPS apiUrl and redacts tokens in auth error responses", async () => {
+    await assert.rejects(
+      () => authenticateWithJwt("http://api.akeyless.io", "p-jwt", "id.jwt"),
+      /https:\/\//,
+    );
+
+    const fetcher: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({ error: "unexpected token t-SECRET-TOKEN-12345" }),
+        { status: 200 },
+      );
+    await assert.rejects(
+      () =>
+        authenticateWithJwt(
+          "https://api.akeyless.io",
+          "p-jwt",
+          "id.jwt",
+          fetcher,
+        ),
+      (err: Error) => {
+        assert.ok(!err.message.includes("t-SECRET-TOKEN-12345"));
+        assert.ok(err.message.includes("[REDACTED]"));
+        return true;
+      },
+    );
+  });
 });

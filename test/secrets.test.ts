@@ -118,4 +118,29 @@ describe("resolveLinkedSecret", () => {
       /Unsupported item type/,
     );
   });
+
+  it("rejects path traversal and non-HTTPS apiUrl", async () => {
+    for (const badPath of [
+      "/postman/../admin/secret",
+      "/./secret",
+      "/postman/..\\admin",
+      "/postman/bad\x00path",
+    ]) {
+      await assert.rejects(
+        () =>
+          resolveLinkedSecret("https://api.akeyless.io", "t-session", {
+            itemPath: badPath,
+          }),
+        /invalid|traversal/i,
+      );
+    }
+
+    await assert.rejects(
+      () =>
+        resolveLinkedSecret("http://api.akeyless.io", "t-session", {
+          itemPath: "/postman/secret",
+        }),
+      /https:\/\//,
+    );
+  });
 });
