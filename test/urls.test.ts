@@ -44,4 +44,20 @@ describe("urls", () => {
       false,
     );
   });
+
+  it("rejects non-HTTPS URLs, embedded credentials, and query/fragment on base URLs", () => {
+    assert.throws(() => normalizeApiUrl("http://api.akeyless.io"), /https:\/\//);
+    assert.throws(
+      () => normalizeApiUrl("https://user:pass@api.akeyless.io"),
+      /embedded credentials/,
+    );
+    assert.throws(
+      () => normalizeApiUrl("https://api.akeyless.io?foo=bar"),
+      /query parameters/,
+    );
+    assert.throws(
+      () => wellKnownUrl("http://auth.akeyless.io/oidc/provider/acc-1"),
+      /https:\/\//,
+    );
+  });
 });

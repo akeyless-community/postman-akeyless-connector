@@ -9,7 +9,31 @@ import {
   type ResolvedSecret,
   type SecretItemType,
 } from "./types.js";
-import { trimSlash } from "./urls.js";
+import { assertHttpsUrl, trimSlash } from "./urls.js";
+
+function validateItemPath(rawPath: string): string {
+  const itemPath = rawPath.trim();
+  if (!itemPath.startsWith("/")) {
+    throw new AkeylessConnectorError(
+      "invalid_item_path",
+      "Item path must be an absolute Akeyless path starting with /",
+    );
+  }
+  if (/[\x00-\x1f\x7f\\]/.test(itemPath)) {
+    throw new AkeylessConnectorError(
+      "invalid_item_path",
+      "Item path contains invalid characters",
+    );
+  }
+  const segments = itemPath.split("/");
+  if (segments.some((segment) => segment === "." || segment === "..")) {
+    throw new AkeylessConnectorError(
+      "invalid_item_path",
+      "Item path must not contain path traversal segments",
+    );
+  }
+  return itemPath;
+}
 
 export function itemTypeFromDescribe(
   body: DescribeItemResponse,
@@ -30,10 +54,12 @@ export async function describeItem(
   itemPath: string,
   fetcher: typeof fetch = fetch,
 ): Promise<DescribeItemResponse> {
+  assertHttpsUrl(apiUrl, "apiUrl");
+  const validatedPath = validateItemPath(itemPath);
   const res = await fetcher(`${trimSlash(apiUrl)}/describe-item`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: itemPath, token }),
+    body: JSON.stringify({ name: validatedPath, token }),
   });
   if (!res.ok) {
     throw new AkeylessConnectorError(
@@ -53,18 +79,20 @@ export async function fetchSecretPayload(
   version: number | undefined,
   fetcher: typeof fetch = fetch,
 ): Promise<unknown> {
+  assertHttpsUrl(apiUrl, "apiUrl");
+  const validatedPath = validateItemPath(itemPath);
   const base = trimSlash(apiUrl);
 
   if (itemType === ITEM_TYPE_DYNAMIC) {
     return postJson(fetcher, `${base}/dynamic-secret-get-value`, {
-      name: itemPath,
+      name: validatedPath,
       token,
     });
   }
 
   if (itemType === ITEM_TYPE_ROTATED) {
     return postJson(fetcher, `${base}/get-rotated-secret-value`, {
-      names: itemPath,
+      names: validatedPath,
       token,
     });
   }
@@ -77,15 +105,15 @@ export async function fetchSecretPayload(
   }
 
   const body: Record<string, unknown> = {
-    names: [itemPath],
+    names: [validatedPath],
     token,
   };
   if (version !== undefined) {
     body.version = version;
   }
   const payload = await postJson(fetcher, `${base}/get-secret-value`, body);
-  if (payload && typeof payload === "object" && itemPath in payload) {
-    return (payload as Record<string, unknown>)[itemPath];
+  if (payload && typeof payload === "object" && validatedPath in payload) {
+    return (payload as Record<string, unknown>)[validatedPath];
   }
   return payload;
 }
@@ -96,13 +124,8 @@ export async function resolveLinkedSecret(
   linked: LinkedSecret,
   fetcher: typeof fetch = fetch,
 ): Promise<ResolvedSecret> {
-  const itemPath = linked.itemPath.trim();
-  if (!itemPath.startsWith("/")) {
-    throw new AkeylessConnectorError(
-      "invalid_item_path",
-      "Item path must be an absolute Akeyless path starting with /",
-    );
-  }
+  assertHttpsUrl(apiUrl, "apiUrl");
+  const itemPath = validateItemPath(linked.itemPath);
 
   const described = await describeItem(apiUrl, token, itemPath, fetcher);
   const itemType = itemTypeFromDescribe(described);

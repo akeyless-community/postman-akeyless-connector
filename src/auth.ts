@@ -8,7 +8,12 @@ import {
   type OpenIdConfiguration,
   type TokenResponse,
 } from "./types.js";
-import { isAllowedRedirectUri, trimSlash, wellKnownUrl } from "./urls.js";
+import {
+  assertHttpsUrl,
+  isAllowedRedirectUri,
+  trimSlash,
+  wellKnownUrl,
+} from "./urls.js";
 
 export interface AuthorizeRequest {
   url: string;
@@ -21,7 +26,8 @@ export async function discoverOpenId(
   issuerUrl: string,
   fetcher: typeof fetch = fetch,
 ): Promise<OpenIdConfiguration> {
-  const url = wellKnownUrl(issuerUrl);
+  const expectedIssuer = trimSlash(issuerUrl.trim());
+  const url = wellKnownUrl(expectedIssuer);
   const res = await fetcher(url, { method: "GET" });
   if (!res.ok) {
     throw new AkeylessConnectorError(
@@ -30,7 +36,43 @@ export async function discoverOpenId(
       res.status,
     );
   }
-  return (await res.json()) as OpenIdConfiguration;
+  const discovery = (await res.json()) as OpenIdConfiguration;
+  if (
+    typeof discovery?.issuer !== "string" ||
+    trimSlash(discovery.issuer) !== expectedIssuer
+  ) {
+    throw new AkeylessConnectorError(
+      "oidc_discovery_failed",
+      "OIDC discovery issuer does not match the configured issuer URL",
+    );
+  }
+  if (typeof discovery.authorization_endpoint !== "string") {
+    throw new AkeylessConnectorError(
+      "oidc_discovery_failed",
+      "OIDC discovery missing authorization_endpoint",
+    );
+  }
+  assertHttpsUrl(discovery.authorization_endpoint, "authorization_endpoint");
+
+  if (typeof discovery.token_endpoint !== "string") {
+    throw new AkeylessConnectorError(
+      "oidc_discovery_failed",
+      "OIDC discovery missing token_endpoint",
+    );
+  }
+  assertHttpsUrl(discovery.token_endpoint, "token_endpoint");
+
+  if (
+    !Array.isArray(discovery.code_challenge_methods_supported) ||
+    !discovery.code_challenge_methods_supported.includes("S256")
+  ) {
+    throw new AkeylessConnectorError(
+      "pkce_s256_unsupported",
+      "Akeyless OIDC App must support PKCE S256",
+    );
+  }
+
+  return discovery;
 }
 
 export function buildAuthorizeRequest(
@@ -50,22 +92,25 @@ export function buildAuthorizeRequest(
     );
   }
 
+  const authUrl = assertHttpsUrl(
+    discovery.authorization_endpoint,
+    "authorization_endpoint",
+  );
+
   const pkce = options?.pkce ?? createPkcePair();
   const state = options?.state ?? randomState();
   const scope = (config.scope ?? DEFAULT_OIDC_SCOPE).trim();
 
-  const params = new URLSearchParams({
-    response_type: "code",
-    client_id: config.clientId,
-    redirect_uri: redirectUri,
-    scope,
-    state,
-    code_challenge: pkce.codeChallenge,
-    code_challenge_method: pkce.codeChallengeMethod,
-  });
+  authUrl.searchParams.set("response_type", "code");
+  authUrl.searchParams.set("client_id", config.clientId);
+  authUrl.searchParams.set("redirect_uri", redirectUri);
+  authUrl.searchParams.set("scope", scope);
+  authUrl.searchParams.set("state", state);
+  authUrl.searchParams.set("code_challenge", pkce.codeChallenge);
+  authUrl.searchParams.set("code_challenge_method", pkce.codeChallengeMethod);
 
   return {
-    url: `${discovery.authorization_endpoint}?${params.toString()}`,
+    url: authUrl.toString(),
     state,
     redirectUri,
     pkce,
@@ -82,6 +127,14 @@ export async function exchangeAuthorizationCode(
   },
   fetcher: typeof fetch = fetch,
 ): Promise<TokenResponse> {
+  const tokenUrl = assertHttpsUrl(discovery.token_endpoint, "token_endpoint");
+  if (!isAllowedRedirectUri(params.redirectUri, POSTMAN_REDIRECT_URIS)) {
+    throw new AkeylessConnectorError(
+      "invalid_redirect_uri",
+      `Redirect URI must be one of: ${POSTMAN_REDIRECT_URIS.join(", ")}`,
+    );
+  }
+
   const body = new URLSearchParams({
     grant_type: "authorization_code",
     client_id: params.clientId,
@@ -90,7 +143,7 @@ export async function exchangeAuthorizationCode(
     code_verifier: params.codeVerifier,
   });
 
-  const res = await fetcher(discovery.token_endpoint, {
+  const res = await fetcher(tokenUrl.toString(), {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body,
@@ -125,12 +178,17 @@ export function jwtForAkeylessAuth(tokens: TokenResponse): string {
   return tokens.access_token;
 }
 
+function redactErrorText(message: string): string {
+  return message.replace(/\bt-[A-Za-z0-9_.-]+/g, "[REDACTED]").slice(0, 200);
+}
+
 export async function authenticateWithJwt(
   apiUrl: string,
   jwtAccessId: string,
   jwt: string,
   fetcher: typeof fetch = fetch,
 ): Promise<string> {
+  assertHttpsUrl(apiUrl, "apiUrl");
   const res = await fetcher(`${trimSlash(apiUrl)}/auth`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -151,10 +209,11 @@ export async function authenticateWithJwt(
 
   const payload = (await res.json()) as AuthResponse & { error?: string };
   if (!payload.token) {
-    throw new AkeylessConnectorError(
-      "akeyless_auth_failed",
-      payload.error || "Akeyless /auth did not return a token",
-    );
+    const safeError =
+      typeof payload.error === "string" && payload.error.trim().length > 0
+        ? redactErrorText(payload.error.trim())
+        : "Akeyless /auth did not return a token";
+    throw new AkeylessConnectorError("akeyless_auth_failed", safeError);
   }
   return payload.token;
 }

@@ -48,4 +48,21 @@ describe("extractSecretField", () => {
       /not a JSON object/,
     );
   });
+
+  it("rejects prototype chain keys such as __proto__, constructor, and toString", () => {
+    const secret = { username: "ada", nested: { token: "ok" } };
+    for (const key of [
+      "__proto__",
+      "constructor",
+      "constructor.name",
+      "prototype",
+      "toString",
+      "nested.constructor",
+    ]) {
+      assert.throws(
+        () => extractSecretField(secret, key),
+        /was not found/,
+      );
+    }
+  });
 });
